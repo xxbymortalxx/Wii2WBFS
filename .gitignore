@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Downloaded third-party conversion engines (run setup_tools.ps1 to populate)
+bin/
+
+# Temporary working directories
+.wii2wbfs_tmp_*/
+test_tmp/
+*.log

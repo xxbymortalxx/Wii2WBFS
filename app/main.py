@@ -7,6 +7,23 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+APP_USER_MODEL_ID = "Wii2WBFS.Converter.1"
+
+
+def _set_windows_app_id() -> None:
+    """Declare an explicit AppUserModelID so Windows does not group under pythonw.exe."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
+_set_windows_app_id()
+
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
@@ -694,11 +711,115 @@ def ensure_app_icon() -> None:
     ICON_PATH.write_bytes(header + entry + png_bytes)
 
 
+def _apply_windows_taskbar_properties(window: QMainWindow) -> None:
+    """Bind the window's taskbar pin/relaunch metadata to Wii2WBFS.exe and its icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class PROPERTYKEY(ctypes.Structure):
+            _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+        class PROPVARIANT(ctypes.Structure):
+            _fields_ = [
+                ("vt", wintypes.USHORT),
+                ("wReserved1", wintypes.WORD),
+                ("wReserved2", wintypes.WORD),
+                ("wReserved3", wintypes.WORD),
+                ("pwszVal", ctypes.c_wchar_p),
+                ("pad", ctypes.c_void_p),
+            ]
+
+        IID_IPropertyStore = GUID(
+            0x886D8EEB, 0x8CF2, 0x4446, (ctypes.c_ubyte * 8)(0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99)
+        )
+        APP_ID_FMTID = GUID(
+            0x9F4C2855, 0x9F79, 0x4B39, (ctypes.c_ubyte * 8)(0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3)
+        )
+
+        PKEY_AppUserModel_RelaunchCommand = PROPERTYKEY(APP_ID_FMTID, 2)
+        PKEY_AppUserModel_RelaunchIconResource = PROPERTYKEY(APP_ID_FMTID, 3)
+        PKEY_AppUserModel_RelaunchDisplayNameResource = PROPERTYKEY(APP_ID_FMTID, 4)
+        PKEY_AppUserModel_ID = PROPERTYKEY(APP_ID_FMTID, 5)
+
+        hwnd = int(window.winId())
+        store_ptr = ctypes.c_void_p()
+        shell32 = ctypes.windll.shell32
+        shell32.SHGetPropertyStoreForWindow.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(GUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        shell32.SHGetPropertyStoreForWindow.restype = ctypes.HRESULT
+
+        hr = shell32.SHGetPropertyStoreForWindow(
+            hwnd, ctypes.byref(IID_IPropertyStore), ctypes.byref(store_ptr)
+        )
+        if hr != 0 or not store_ptr:
+            return
+
+        vtable = ctypes.cast(
+            ctypes.cast(store_ptr, ctypes.POINTER(ctypes.c_void_p)).contents,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        ReleaseProto = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+        SetValueProto = ctypes.WINFUNCTYPE(
+            ctypes.HRESULT,
+            ctypes.c_void_p,
+            ctypes.POINTER(PROPERTYKEY),
+            ctypes.POINTER(PROPVARIANT),
+        )
+        CommitProto = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p)
+
+        release_fn = ReleaseProto(vtable[2])
+        set_value_fn = SetValueProto(vtable[6])
+        commit_fn = CommitProto(vtable[7])
+
+        try:
+            exe_path = APP_DIR.parent / "Wii2WBFS.exe"
+            if exe_path.exists():
+                relaunch_cmd = f'"{exe_path}"'
+                icon_res = f"{exe_path},0"
+            else:
+                relaunch_cmd = f'"{sys.executable}" "{Path(__file__).resolve()}"'
+                icon_res = str(ICON_PATH)
+
+            VT_LPWSTR = 31
+            props = [
+                (PKEY_AppUserModel_ID, APP_USER_MODEL_ID),
+                (PKEY_AppUserModel_RelaunchCommand, relaunch_cmd),
+                (PKEY_AppUserModel_RelaunchDisplayNameResource, "Wii2WBFS"),
+                (PKEY_AppUserModel_RelaunchIconResource, icon_res),
+            ]
+            for key, val in props:
+                pv = PROPVARIANT(vt=VT_LPWSTR, pwszVal=val)
+                set_value_fn(store_ptr, ctypes.byref(key), ctypes.byref(pv))
+            commit_fn(store_ptr)
+        finally:
+            release_fn(store_ptr)
+    except Exception:
+        pass
+
+
 def main() -> int:
     app = QApplication(sys.argv)
+    app.setApplicationName("Wii2WBFS")
     ensure_app_icon()
+    if ICON_PATH.exists():
+        app.setWindowIcon(QIcon(str(ICON_PATH)))
     initial = [Path(arg) for arg in sys.argv[1:] if Path(arg).exists()]
     window = MainWindow(initial_paths=initial or None)
+    _apply_windows_taskbar_properties(window)
     window.show()
     return app.exec()
 
